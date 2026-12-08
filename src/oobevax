@@ -1,0 +1,282 @@
+#!/bin/bash
+# oobevax - give a factory-fresh Windows 11 install a local account before first boot.
+#
+# Finds the Windows partition, checks it has not been set up yet, merges an
+# answer file (HideOnlineAccountScreens + a local admin) into the place Windows
+# Setup reads during the first-boot (oobeSystem) pass, then reboots.
+#
+# Kernel command line options (all optional):
+#   oobevax.user=NAME  oobevax.password=PW   preset the account
+#   oobevax.auto=1      no questions; first eligible Windows partition
+#   oobevax.noreboot=1  power off instead of reboot (testing)
+#   oobevax.keepprivacy=1  don't skip the privacy pages
+
+set -u
+VERSION=0.1
+LOG=/run/oobevax.log
+MNT=/mnt/win
+SHARE=/usr/share/oobevax
+LABEL=OOBEVAX
+BT="oobevax $VERSION - local account vaccine for Windows"
+
+USER_PRESET="" PW_PRESET="" PW_SET=0 AUTO=0 NOREBOOT=0 KEEPPRIV=0
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    oobevax.user=*)     USER_PRESET="${arg#*=}" ;;
+    oobevax.password=*) PW_PRESET="${arg#*=}"; PW_SET=1 ;;
+    oobevax.auto=1)     AUTO=1 ;;
+    oobevax.noreboot=1) NOREBOOT=1 ;;
+    oobevax.keepprivacy=1) KEEPPRIV=1 ;;
+  esac
+done
+
+SERIAL=""; grep -q 'console=ttyS' /proc/cmdline && SERIAL=/dev/console
+log() {
+  echo "oobevax: $*" >>"$LOG"
+  echo "oobevax: $*" >/dev/kmsg 2>/dev/null
+  [ -n "$SERIAL" ] && echo "oobevax: $*" >"$SERIAL" 2>/dev/null
+  return 0
+}
+
+msg()   { [ "$AUTO" = 1 ] && { log "MSG: $1"; return 0; }; whiptail --backtitle "$BT" --title "${2:-oobevax}" --msgbox "$1" 0 0; }
+yesno() { [ "$AUTO" = 1 ] && { log "AUTO-YES: $1"; return 0; }; whiptail --backtitle "$BT" --title "${2:-oobevax}" --yesno "$1" 0 0; }
+
+finish() { # $1 = reboot|poweroff
+  sync
+  if [ "$NOREBOOT" = 1 ] || [ "$1" = poweroff ]; then log "powering off"; systemctl poweroff; else log "rebooting"; systemctl reboot; fi
+  exit 0
+}
+
+die() {
+  log "FAILED: $1"
+  umount "$MNT" 2>/dev/null
+  if [ "$AUTO" = 1 ]; then finish poweroff; fi
+  while :; do
+    choice=$(whiptail --backtitle "$BT" --title "Nothing was changed" --menu "$1\n\nWhat now?" 0 0 0 \
+      reboot "Reboot" poweroff "Power off" shell "Open a shell (exit to return here)" 3>&1 1>&2 2>&3) || choice=reboot
+    case "$choice" in
+      shell) clear; echo "Log: $LOG   Windows partition mounts at $MNT"; bash -l ;;
+      *) finish "$choice" ;;
+    esac
+  done
+}
+
+# Case-insensitive path lookup (NTFS is case-insensitive, Linux isn't).
+ci_path() { # ci_path BASE REL/PATH -> prints real path or fails
+  local cur="$1" part next; local IFS=/
+  for part in $2; do
+    [ -z "$part" ] && continue
+    next=$(find "$cur" -mindepth 1 -maxdepth 1 -iname "$part" -print -quit 2>/dev/null)
+    [ -n "$next" ] || return 1
+    cur="$next"
+  done
+  printf '%s\n' "$cur"
+}
+
+winpath() { # /mnt/win/Windows/Panther/x -> C:\Windows\Panther\x
+  local rel="${1#$MNT/}"; printf 'C:\\%s' "${rel//\//\\}"
+}
+
+reg() { hivexget "$HIVE" '\Setup' "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------- start
+mkdir -p "$MNT"
+: >"$LOG"
+setfont /usr/share/consolefonts/Lat15-TerminusBold24x12.psf.gz 2>/dev/null
+export NEWT_COLORS='root=white,blue window=black,lightgray border=black,lightgray button=white,green actbutton=white,green'
+log "starting, auto=$AUTO"
+
+[ "$AUTO" = 1 ] || whiptail --backtitle "$BT" --title "Welcome" --yesno \
+"This stick gives a NEW Windows 11 PC a normal local account,
+so first-boot setup won't demand a Microsoft account.
+
+It will:
+  1. find the Windows partition on this PC
+  2. check Windows has not been set up yet
+  3. add an answer file for Windows Setup (backing up any existing one)
+  4. reboot into Windows setup
+
+Nothing else on the disk is touched. Continue?" 0 0 || finish poweroff
+
+# Which disk are we booted from? (don't scan it, and watch for its removal)
+LIVEDEV=$(blkid -L "$LABEL" 2>/dev/null)
+LIVEDISK=""
+[ -n "$LIVEDEV" ] && LIVEDISK=$(lsblk -no PKNAME "$LIVEDEV" 2>/dev/null | head -1)
+[ -z "$LIVEDISK" ] && [ -n "$LIVEDEV" ] && LIVEDISK=$(basename "$LIVEDEV")
+log "live medium: ${LIVEDEV:-unknown} disk: ${LIVEDISK:-unknown}"
+
+udevadm settle 2>/dev/null; sleep 1
+
+# ---------------------------------------------------------------- find Windows
+CANDS=() BITLOCKER=()
+pairval() { [[ "$1" =~ $2=\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"; }
+while read -r line; do
+  dev="/dev/$(pairval "$line" NAME)"; fstype=$(pairval "$line" FSTYPE); pk=$(pairval "$line" PKNAME)
+  [ -n "$LIVEDISK" ] && { [ "$pk" = "$LIVEDISK" ] || [ "$dev" = "/dev/$LIVEDISK" ]; } && continue
+  case "$fstype" in
+    BitLocker) BITLOCKER+=("$dev") ;;
+    ntfs)
+      if ntfs-3g -o ro "$dev" "$MNT" 2>/dev/null || mount -t ntfs3 -o ro "$dev" "$MNT" 2>/dev/null; then
+        if ci_path "$MNT" Windows/System32/config/SYSTEM >/dev/null; then CANDS+=("$dev"); fi
+        umount "$MNT"
+      fi ;;
+  esac
+done < <(lsblk -Pno NAME,FSTYPE,PKNAME)
+log "windows candidates: ${CANDS[*]:-none}  bitlocker: ${BITLOCKER[*]:-none}"
+
+if [ ${#CANDS[@]} -eq 0 ]; then
+  if [ ${#BITLOCKER[@]} -gt 0 ]; then
+    die "Found an encrypted (BitLocker) partition: ${BITLOCKER[*]}.
+Linux can't safely write into it.
+
+Do it from Windows setup instead: on the first setup screen press
+Shift+F10 and run
+   copy D:\\autounattend.xml C:\\Windows\\Panther\\unattend.xml
+(using your USB stick's letter), then reboot."
+  fi
+  die "No Windows installation found on this PC."
+fi
+
+TARGET_DEV="${CANDS[0]}"
+if [ ${#CANDS[@]} -gt 1 ] && [ "$AUTO" != 1 ]; then
+  items=(); for d in "${CANDS[@]}"; do items+=("$d" "$(lsblk -no SIZE,LABEL,MODEL "$d" | head -1)"); done
+  TARGET_DEV=$(whiptail --backtitle "$BT" --title "Several Windows installs" --menu "Which one should get the local account?" 0 0 0 "${items[@]}" 3>&1 1>&2 2>&3) || finish poweroff
+fi
+log "target: $TARGET_DEV"
+
+# ---------------------------------------------------------------- mount rw
+mount_err=$(ntfs-3g -o rw "$TARGET_DEV" "$MNT" 2>&1); rc=$?
+if [ $rc -ne 0 ]; then
+  log "rw mount failed ($rc): $mount_err"
+  if [ $rc -eq 14 ] || echo "$mount_err" | grep -qiE 'hibernat|unclean|fast restart'; then
+    yesno "Windows left this partition hibernated / not cleanly shut down
+(Fast Startup). On a brand-new PC there's nothing to lose by clearing it.
+
+Clear the hibernation data and continue?" "Hibernated Windows" || die "Left untouched (hibernated)."
+    ntfs-3g -o rw,remove_hiberfile "$TARGET_DEV" "$MNT" || die "Could not mount $TARGET_DEV read-write."
+  else
+    die "Could not mount $TARGET_DEV read-write:
+$mount_err"
+  fi
+fi
+
+# ---------------------------------------------------------------- has setup run yet?
+HIVE=$(ci_path "$MNT" Windows/System32/config/SYSTEM)
+INPROG=$(reg SystemSetupInProgress); OOBEPROG=$(reg OOBEInProgress)
+log "registry: SystemSetupInProgress=${INPROG:-?} OOBEInProgress=${OOBEPROG:-?}"
+PROFILES=$(ls -1 "$MNT/Users" 2>/dev/null | grep -viE '^(public|default|default user|all users|defaultuser0|desktop\.ini)$' | tr '\n' ' ')
+
+if [ "${INPROG:-}" = 0 ] || [ -n "$PROFILES" ]; then
+  die "This Windows has already been set up${PROFILES:+ (user folders: $PROFILES)}.
+The vaccine only works before the first-boot setup.
+
+Good news: on a finished install you can simply add a local account in
+Settings > Accounts > Other users, or with
+   net user NAME PASSWORD /add
+   net localgroup Administrators NAME /add"
+fi
+if [ -z "${INPROG:-}" ]; then
+  yesno "Couldn't read Windows' setup state from the registry.
+No user folders exist yet, so it looks fresh. Continue anyway?" "Unknown state" || die "Stopped by you."
+fi
+
+# ---------------------------------------------------------------- where does Setup look?
+# Order Windows uses: registry UnattendFile, Panther\Unattend\, Panther\, (removable media),
+# System32\Sysprep\, root of system drive. The first file found wins, so merge into that one.
+TARGET="" EXISTED=0
+regfile=$(reg UnattendFile)
+if [ -n "$regfile" ]; then
+  rel=$(printf '%s' "$regfile" | sed -E 's#^(%(SystemRoot|WINDIR)%)#Windows#I; s#^[A-Za-z]:\\##; s#\\#/#g')
+  p=$(ci_path "$MNT" "$rel") && { TARGET="$p"; EXISTED=1; }
+  log "registry UnattendFile=$regfile -> ${p:-missing}"
+fi
+if [ -z "$TARGET" ]; then
+  for rel in Windows/Panther/Unattend/Unattend.xml Windows/Panther/Unattend.xml \
+             Windows/System32/Sysprep/Unattend.xml Unattend.xml; do
+    if p=$(ci_path "$MNT" "$rel"); then TARGET="$p"; EXISTED=1; break; fi
+  done
+fi
+if [ -z "$TARGET" ]; then
+  pan=$(ci_path "$MNT" Windows/Panther) || { win=$(ci_path "$MNT" Windows); mkdir -p "$win/Panther"; pan="$win/Panther"; }
+  TARGET="$pan/unattend.xml"
+fi
+log "answer file: $TARGET (existing=$EXISTED)"
+
+# ---------------------------------------------------------------- account details
+NAME="$USER_PRESET"
+if [ "$AUTO" != 1 ]; then
+  while :; do
+    NAME=$(whiptail --backtitle "$BT" --title "Your local account" --inputbox "User name for your Windows account:" 0 50 "${NAME:-}" 3>&1 1>&2 2>&3) || die "Stopped by you."
+    if [[ "$NAME" =~ ^[A-Za-z0-9._-]{1,20}$ ]] && ! [[ "${NAME,,}" =~ ^(administrator|guest|defaultaccount|system|user|admin)$ ]]; then break; fi
+    msg "Please use 1-20 letters, digits, dot, dash or underscore
+(and not a reserved name like Administrator, Guest, User, Admin)." "Name not allowed"
+  done
+fi
+[ -n "$NAME" ] || NAME=localuser
+
+PW="$PW_PRESET"
+if [ "$AUTO" != 1 ] && [ "$PW_SET" != 1 ]; then
+  while :; do
+    PW=$(whiptail --backtitle "$BT" --title "Password" --passwordbox "Password for $NAME (leave empty for none - you can set one later):" 0 60 3>&1 1>&2 2>&3) || die "Stopped by you."
+    PW2=$(whiptail --backtitle "$BT" --title "Password" --passwordbox "Same password again:" 0 60 3>&1 1>&2 2>&3) || die "Stopped by you."
+    [ "$PW" = "$PW2" ] && break
+    msg "The passwords didn't match. Try again." "Mismatch"
+  done
+fi
+
+# ---------------------------------------------------------------- write it
+WT=$(winpath "$TARGET")
+if [ "$EXISTED" = 1 ]; then
+  cp -p "$TARGET" "$TARGET.oobevax-orig" || die "Could not back up $TARGET"
+  CLEAN="cmd /c move /y \"$WT.oobevax-orig\" \"$WT\""
+  IN="$TARGET.oobevax-orig"
+else
+  CLEAN="cmd /c del /f /q \"$WT\""
+  IN=-
+fi
+privflag=(); [ "$KEEPPRIV" = 1 ] && privflag=(--no-privacy)
+TMP=$(mktemp)
+if ! python3 /usr/lib/oobevax/oobevax-merge.py "$IN" "$TMP" --user "$NAME" --password "$PW" --cleanup-cmd "$CLEAN" "${privflag[@]}" 2>>"$LOG"; then
+  rm -f "$TMP"; die "Could not build the answer file (see $LOG)."
+fi
+cp "$TMP" "$TARGET" && rm -f "$TMP" && sync || die "Writing $TARGET failed."
+grep -q "<Name>$NAME</Name>" "$TARGET" || die "Verification of $TARGET failed."
+cp "$TARGET" "/run/oobevax-written.xml" 2>/dev/null
+log "wrote $TARGET for user $NAME"
+umount "$MNT" || { sync; umount -l "$MNT"; }
+log "SUCCESS"
+
+# ---------------------------------------------------------------- success vibe
+if [ -e /dev/fb0 ] && [ -f "$SHARE/success.png" ] && [ "$AUTO" != 1 ]; then
+  fbi -T 1 -d /dev/fb0 -a --noverbose "$SHARE/success.png" </dev/tty1 >/dev/null 2>&1 &
+  sleep 10
+  pkill -x fbi 2>/dev/null; sleep 0.5; clear
+else
+  [ "$AUTO" = 1 ] || { clear; printf '\n\n      *** Windows vaccinated! Local account "%s" is ready. ***\n' "$NAME"; sleep 10; }
+fi
+
+cable=""
+for c in /sys/class/net/*/carrier; do
+  [ "$(cat "$c" 2>/dev/null)" = 1 ] && [ "${c#/sys/class/net/lo/}" = "$c" ] && cable=yes
+done
+
+if [ "$AUTO" != 1 ]; then
+  clear
+  cat <<EOF
+
+
+   Done. Windows setup will create the local account "$NAME".
+
+   ${cable:+>> A network cable is plugged in. Unplug it until you reach the desktop. <<}
+
+   Please REMOVE THE USB STICK now.
+   The PC reboots as soon as the stick is gone (or press Enter).
+
+EOF
+  while :; do
+    if [ -n "$LIVEDISK" ] && [ ! -e "/sys/block/$LIVEDISK" ]; then break; fi
+    read -r -t 1 -n 1 && break
+  done
+  echo "   Rebooting..."; sleep 2
+fi
+finish reboot
